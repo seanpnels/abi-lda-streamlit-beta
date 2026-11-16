@@ -374,7 +374,7 @@ MARKET_PICKER_HTML=r'''<!doctype html><html><head><meta charset="utf-8"><style>
 .footer{display:flex;flex-direction:column;align-items:flex-start;gap:12px;margin-top:15px}.footer span{font-size:12px;color:#aebdcd}
 #apply{background:#20bda9;color:#052820;border:0;border-radius:7px;padding:10px 16px;font:600 13px Arial,sans-serif;cursor:pointer}#apply:disabled{opacity:.45;cursor:default}
 @media(max-width:520px){.panel{padding:14px}.market-row{gap:6px}.market-name{font-size:12px}.distance-group button{padding:7px 8px;min-width:48px}}
-</style></head><body><div class="panel" id="panel"><div class="heading">Campaign markets &amp; distances</div><div class="sub">Confirm your detected markets. Use 500′ by default or select a 250′ exception.</div><div id="selected"></div><button id="add" type="button">+ Add market</button><div id="searchbox" hidden><input id="search" type="search" aria-label="Search markets" placeholder="Type a market name…" autocomplete="off"><div id="results" role="listbox" aria-label="Available markets"></div></div><div class="footer"><span id="summary"></span><button id="apply" type="button">Apply campaign settings</button></div></div>
+</style></head><body><div class="panel" id="panel"><div class="heading">Campaign markets &amp; distances</div><div class="sub">Confirm your detected markets. Use 500′ by default or select a 250′ exception.</div><div id="selected"></div><button id="add" type="button">+ Add market</button><div id="searchbox" hidden><input id="search" type="search" aria-label="Search markets" placeholder="Type a market name…" autocomplete="off"><div id="results" role="listbox" aria-label="Available markets"></div></div><div class="footer"><span id="summary"></span><button id="apply" type="button">Run Nationwide Screening</button></div></div>
 <script>
 let options=[],rules={},initialized=false,lastHeight=0;
 const selected=document.getElementById('selected'),add=document.getElementById('add'),searchbox=document.getElementById('searchbox'),search=document.getElementById('search'),results=document.getElementById('results'),summary=document.getElementById('summary'),apply=document.getElementById('apply');
@@ -417,7 +417,7 @@ send('streamlit:componentReady',{apiVersion:1});
 def market_picker_component():
     directory=Path(tempfile.mkdtemp(prefix='lda_market_picker_'))
     (directory/'index.html').write_text(MARKET_PICKER_HTML,encoding='utf-8')
-    return components.declare_component('lda_campaign_panel_v2',path=str(directory))
+    return components.declare_component('lda_campaign_panel_v3',path=str(directory))
 
 
 @st.cache_resource(show_spinner=False, max_entries=1)
@@ -464,7 +464,7 @@ initial_rules={labels[label]:st.session_state['stage6_dma_distances'].get(labels
 panel_value=market_picker_component()(
     options=[{'value':code,'label':dma_names[code]} for code in labels.values()],
     initial_rules=initial_rules,
-    key='campaign_panel_v2_'+hashlib.sha256(str(settings_context).encode()).hexdigest()[:16]
+    key='campaign_panel_v3_'+hashlib.sha256(str(settings_context).encode()).hexdigest()[:16]
         +'_'+str(st.session_state.get('stage6_panel_revision',0)),default=None)
 if panel_value is not None:
     try:
@@ -477,10 +477,15 @@ if panel_value is not None:
         st.session_state['stage6_dma_selection']=selected_labels
         st.session_state['stage6_dma_distances'].update(dma_distances)
         st.session_state['stage6_settings']={'labels':selected_labels,'distances':dma_distances}
+        # A new click in the embedded market picker both applies settings and starts screening.
+        revision=panel_value.get('revision')
+        if revision is not None and revision != st.session_state.get('stage6_last_screen_revision'):
+            st.session_state['stage6_last_screen_revision']=revision
+            st.session_state['stage6_pending_run']=True
     except (KeyError,TypeError,ValueError) as exc:
         st.error(f'Campaign settings: {exc}');st.stop()
 if 'stage6_settings' not in st.session_state:
-    st.info('Confirm your markets and distances, then click Apply campaign settings.');reset_control();st.stop()
+    st.info('Confirm your markets and distances, then click Run Nationwide Screening.');reset_control();st.stop()
 applied=st.session_state['stage6_settings']
 selected_labels=applied['labels'];dma_distances=applied['distances']
 st.caption('Applied distances: '+ ' · '.join(f'{dma_names[code]}: {distance} ft' for code,distance in dma_distances.items()))
@@ -930,8 +935,9 @@ def add_suggested_markets_and_rerun(codes):
     st.session_state['stage6_rerun_requested'] = True
 
 
-run_clicked=st.button('Run Nationwide Screening',type='primary')
-run_clicked=st.session_state.pop('stage6_rerun_requested',False) or run_clicked
+new_click=st.session_state.pop('stage6_pending_run',False)
+retry_requested=st.session_state.pop('stage6_rerun_requested',False)
+run_clicked=new_click or retry_requested
 progress=st.status('Screening in progress… Checking placement coordinates',state='running',expanded=True) if run_clicked else None
 try:
     chosen=[labels[x] for x in selected_labels]
