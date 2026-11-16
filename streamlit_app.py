@@ -197,28 +197,43 @@ def market_column_names(frame):
 
 
 def read_inventory_grids(files):
-    frames=[];all_columns=set()
+    frames=[];all_columns=set();skipped_sheets=[]
+    def find(frame,names):
+        return next((c for c in frame.columns if str(c).strip().lower() in names),None)
     for upload in files:
         blob=io.BytesIO(upload.getvalue())
-        frame=(pd.read_excel(blob,dtype=object) if upload.name.lower().endswith('.xlsx')
-               else pd.read_csv(blob,dtype=object,encoding='utf-8-sig'))
-        if frame.empty:raise ValueError(f'{upload.name}: empty inventory')
-        def find(names):return next((c for c in frame.columns if str(c).strip().lower() in names),None)
-        lat=find({'latitude','lat'});lon=find({'longitude','lon','lng','long'})
-        if lat is None or lon is None:raise ValueError(f'{upload.name}: Latitude and Longitude columns required')
-        frames.append((upload.name,frame,lat,lon,market_column_names(frame)))
-        all_columns.update(frame.columns)
+        if upload.name.lower().endswith('.xlsx'):
+            with pd.ExcelFile(blob) as workbook:
+                sheets=[(name,pd.read_excel(workbook,sheet_name=name,dtype=object))
+                        for name in workbook.sheet_names]
+        else:
+            sheets=[('CSV',pd.read_csv(blob,dtype=object,encoding='utf-8-sig'))]
+        for sheet_name,frame in sheets:
+            if frame.empty:
+                skipped_sheets.append(f'{upload.name} / {sheet_name} (empty)')
+                continue
+            lat=find(frame,{'latitude','lat'});lon=find(frame,{'longitude','lon','lng','long'})
+            if lat is None and lon is None:
+                skipped_sheets.append(f'{upload.name} / {sheet_name} (no coordinate columns)')
+                continue
+            if lat is None or lon is None:
+                raise ValueError(f'{upload.name} / {sheet_name}: both Latitude and Longitude columns required')
+            frames.append((upload.name,sheet_name,frame,lat,lon,market_column_names(frame)))
+            all_columns.update(frame.columns)
+    if not frames:
+        raise ValueError('No worksheets with Latitude and Longitude columns found in the uploaded grids.')
     def unique(base):
         name=base;n=2
         while name in all_columns:name=f'{base}_{n}';n+=1
         all_columns.add(name);return name
-    meta={key:unique(base) for key,base in [('file','source_grid'),('row','source_excel_row'),
-          ('lat','screening_latitude'),('lon','screening_longitude'),
+    meta={key:unique(base) for key,base in [('file','source_grid'),('sheet','source_sheet'),
+          ('row','source_excel_row'),('lat','screening_latitude'),('lon','screening_longitude'),
           ('market','source_market'),('market_column','source_market_column')]}
     combined=[];summaries=[]
-    for filename,frame,lat,lon,market_columns in frames:
+    for filename,sheet_name,frame,lat,lon,market_columns in frames:
         frame=frame.copy()
-        frame[meta['file']]=filename;frame[meta['row']]=range(2,len(frame)+2)
+        frame[meta['file']]=filename;frame[meta['sheet']]=sheet_name
+        frame[meta['row']]=range(2,len(frame)+2)
         frame[meta['lat']]=frame[lat];frame[meta['lon']]=frame[lon]
         values=[];origins=[]
         for _,row in frame.iterrows():
@@ -228,8 +243,9 @@ def read_inventory_grids(files):
             origins.append(str(column) if column is not None else '')
         frame[meta['market']]=values;frame[meta['market_column']]=origins
         combined.append(frame)
-        summaries.append({'Grid':filename,'Placements':len(frame),'Market columns':', '.join(map(str,market_columns)) or 'None found'})
-    return pd.concat(combined,ignore_index=True,sort=False),meta,summaries
+        summaries.append({'Grid':filename,'Worksheet':sheet_name,'Placements':len(frame),
+                          'Market columns':', '.join(map(str,market_columns)) or 'None found'})
+    return pd.concat(combined,ignore_index=True,sort=False),meta,summaries,skipped_sheets
 
 
 def suggest_market_dmas(values,names):
@@ -315,7 +331,7 @@ def selected_dma_geometry(repo,asset_id,token,code):
 with st.spinner('Reading your grids and detecting markets…'):
     rels = show_osm_refresh()
     try:
-        df,inventory_meta,grid_summaries=read_inventory_grids(files)
+        df,inventory_meta,grid_summaries,skipped_sheets=read_inventory_grids(files)
         lat_col=inventory_meta['lat'];lon_col=inventory_meta['lon']
     except Exception as exc:
         st.error(f'Inventory error: {exc}');st.stop()
@@ -336,16 +352,17 @@ with st.spinner('Reading your grids and detecting markets…'):
     labels={f'{dma_names[k]} ({k})':k for k in sorted(dma_names,key=lambda k:dma_names[k])}
     suggested_codes,market_review=suggest_market_dmas(df[inventory_meta['market']],dma_names)
 
-st.caption(f'{len(files)} grid(s) loaded: {len(df):,} placements total. Source filenames are included in exports.')
+st.caption(f'{len(files)} file(s), {len(grid_summaries)} worksheet(s) loaded: {len(df):,} placements total. Source file and worksheet are included in exports.')
 with st.expander('Uploaded grids'):
     st.dataframe(pd.DataFrame(grid_summaries),hide_index=True)
+    if skipped_sheets: st.caption('Skipped worksheets: ' + '; '.join(skipped_sheets))
 
 MARKET_PICKER_HTML=r'''<!doctype html><html><head><meta charset="utf-8"><style>
 *{box-sizing:border-box}html,body{margin:0;background:transparent;font:14px Arial,sans-serif;color:var(--text,#eef3f8)}
 .panel{background:linear-gradient(135deg,#182638,#101b29);border:1px solid #334155;border-top:3px solid #2dd4a6;border-radius:14px;padding:18px 20px;color:#eef3f8}
 .heading{font-size:16px;font-weight:700}.sub{color:#aebdcd;font-size:12px;margin:6px 0 14px}
 #selected{max-height:330px;overflow:auto}.market-row{display:flex;align-items:center;gap:14px;padding:10px 0;border-bottom:1px solid #33415588}
-.market-detail{display:block;font-size:12px;color:#aebdcd;margin-top:5px;font-weight:400}.unmatched-row{border-left:3px solid #ffd166;padding-left:10px}.dma-select{max-width:48%;background:#101b29;color:#eef3f8;border:1px solid #526176;border-radius:6px;padding:8px}.market-name{flex:1;min-width:0;font-size:14px;font-weight:500;line-height:1.4}.distance-group{display:flex;border:1px solid #46566b;border-radius:7px;overflow:hidden;flex-shrink:0}
+.market-name{flex:1;min-width:0;font-size:14px;font-weight:500;line-height:1.4}.distance-group{display:flex;border:1px solid #46566b;border-radius:7px;overflow:hidden;flex-shrink:0}
 .distance-group button{font:inherit;padding:7px 12px;background:transparent;color:#b9c6d5;border:0;cursor:pointer;min-width:60px}
 .distance-group button.active{background:#20bda9;color:#052820;font-weight:700}.remove{background:transparent;color:#9eafc3;border:0;font-size:21px;cursor:pointer;padding:3px 6px}.remove:hover{color:#ff777e}
 #add{border:0;background:transparent;color:#2dd4a6;padding:12px 0 5px;font:inherit;cursor:pointer;text-align:left}
@@ -357,9 +374,9 @@ MARKET_PICKER_HTML=r'''<!doctype html><html><head><meta charset="utf-8"><style>
 .footer{display:flex;flex-direction:column;align-items:flex-start;gap:12px;margin-top:15px}.footer span{font-size:12px;color:#aebdcd}
 #apply{background:#20bda9;color:#052820;border:0;border-radius:7px;padding:10px 16px;font:600 13px Arial,sans-serif;cursor:pointer}#apply:disabled{opacity:.45;cursor:default}
 @media(max-width:520px){.panel{padding:14px}.market-row{gap:6px}.market-name{font-size:12px}.distance-group button{padding:7px 8px;min-width:48px}}
-</style></head><body><div class="panel" id="panel"><div class="heading">Campaign markets &amp; distances</div><div class="sub">Review grid markets and placement counts here. Assign any unmatched market, then choose 500′ or a 250′ exception.</div><div id="selected"></div><button id="add" type="button">+ Add market</button><div id="searchbox" hidden><input id="search" type="search" aria-label="Search markets" placeholder="Type a market name…" autocomplete="off"><div id="results" role="listbox" aria-label="Available markets"></div></div><div class="footer"><span id="summary"></span><button id="apply" type="button">Run Nationwide Screening</button></div></div>
+</style></head><body><div class="panel" id="panel"><div class="heading">Campaign markets &amp; distances</div><div class="sub">Confirm your detected markets. Use 500′ by default or select a 250′ exception.</div><div id="selected"></div><button id="add" type="button">+ Add market</button><div id="searchbox" hidden><input id="search" type="search" aria-label="Search markets" placeholder="Type a market name…" autocomplete="off"><div id="results" role="listbox" aria-label="Available markets"></div></div><div class="footer"><span id="summary"></span><button id="apply" type="button">Apply campaign settings</button></div></div>
 <script>
-let options=[],rules={},marketRows=[],assignments={},initialized=false,lastHeight=0;
+let options=[],rules={},initialized=false,lastHeight=0;
 const selected=document.getElementById('selected'),add=document.getElementById('add'),searchbox=document.getElementById('searchbox'),search=document.getElementById('search'),results=document.getElementById('results'),summary=document.getElementById('summary'),apply=document.getElementById('apply');
 function send(type,extra){window.parent.postMessage(Object.assign({isStreamlitMessage:true,type:type},extra||{}),'*');}
 function resize(){const height=Math.ceil(document.getElementById('panel').getBoundingClientRect().height)+6;if(height!==lastHeight){lastHeight=height;send('streamlit:setFrameHeight',{height:height});}}
@@ -370,43 +387,26 @@ function filter(){
  if(!matches.length){const empty=document.createElement('div');empty.className='option';empty.textContent='No matching markets';results.appendChild(empty);}
  resize();
 }
-function assignedCode(item){return assignments[item.market]||item.code;}
 function render(){
  selected.replaceChildren();
- const unresolved=marketRows.filter(item=>!(assignedCode(item) in rules));
- unresolved.forEach(item=>{
-  const row=document.createElement('div');row.className='market-row unmatched-row';
-  const name=document.createElement('div');name.className='market-name';name.textContent=item.market;
-  const detail=document.createElement('span');detail.className='market-detail';detail.textContent=item.count+' placement'+(item.count===1?'':'s')+' · DMA not selected';name.appendChild(detail);row.appendChild(name);
-  const select=document.createElement('select');select.className='dma-select';select.setAttribute('aria-label','Assign DMA for '+item.market);
-  const placeholder=document.createElement('option');placeholder.value='';placeholder.textContent='Select DMA…';select.appendChild(placeholder);
-  options.forEach(option=>{const choice=document.createElement('option');choice.value=option.value;choice.textContent=option.label;select.appendChild(choice);});
-  select.onchange=()=>{if(select.value){assignments[item.market]=select.value;if(!(select.value in rules))rules[select.value]=500;render();}};
-  row.appendChild(select);selected.appendChild(row);
- });
  options.filter(option=>option.value in rules).forEach(option=>{
   const row=document.createElement('div');row.className='market-row';
-  const name=document.createElement('div');name.className='market-name';name.textContent=option.label;
-  const sources=marketRows.filter(item=>assignedCode(item)===option.value);
-  const detail=document.createElement('span');detail.className='market-detail';
-  const count=sources.reduce((sum,item)=>sum+item.count,0);
-  detail.textContent=sources.length ? count+' placement'+(count===1?'':'s')+' · Grid: '+sources.map(item=>item.market+(assignments[item.market]?' (assigned)':'')).join('; ') : 'Manually added market';
-  name.appendChild(detail);row.appendChild(name);
+  const name=document.createElement('div');name.className='market-name';name.textContent=option.label;row.appendChild(name);
   const group=document.createElement('div');group.className='distance-group';group.setAttribute('role','group');group.setAttribute('aria-label',option.label+' distance');
   [500,250].forEach(distance=>{const button=document.createElement('button');button.type='button';button.className=rules[option.value]===distance?'active':'';button.textContent=distance+'′';button.setAttribute('aria-pressed',String(rules[option.value]===distance));button.onclick=()=>{rules[option.value]=distance;render();};group.appendChild(button);});row.appendChild(group);
-  const remove=document.createElement('button');remove.className='remove';remove.type='button';remove.textContent='×';remove.setAttribute('aria-label','Remove '+option.label);remove.onclick=()=>{delete rules[option.value];Object.keys(assignments).forEach(market=>{if(assignments[market]===option.value)delete assignments[market];});render();};row.appendChild(remove);selected.appendChild(row);
+  const remove=document.createElement('button');remove.className='remove';remove.type='button';remove.textContent='×';remove.setAttribute('aria-label','Remove '+option.label);remove.onclick=()=>{delete rules[option.value];render();};row.appendChild(remove);selected.appendChild(row);
  });
  if(!Object.keys(rules).length){const empty=document.createElement('div');empty.id='empty';empty.textContent='No markets selected. Add a market below.';selected.appendChild(empty);}
- const count=Object.keys(rules).length;summary.textContent=count+' market'+(count===1?'':'s')+' selected'+(unresolved.length?' · '+unresolved.length+' grid market(s) need a DMA selection':'');apply.disabled=count===0;
+ const count=Object.keys(rules).length;summary.textContent=count+' market'+(count===1?'':'s')+' selected';apply.disabled=count===0;
  if(!searchbox.hidden)filter();else resize();
 }
 add.onclick=()=>{searchbox.hidden=!searchbox.hidden;add.textContent=searchbox.hidden?'+ Add market':'− Close search';if(!searchbox.hidden){filter();search.focus();}resize();};
 search.addEventListener('input',filter);
 search.addEventListener('keydown',event=>{if(event.key==='Escape'){searchbox.hidden=true;add.textContent='+ Add market';resize();}if(event.key==='Enter'){event.preventDefault();const first=results.querySelector('button');if(first)first.click();}});
-apply.onclick=()=>send('streamlit:setComponentValue',{value:{distances:Object.assign({},rules),assignments:Object.assign({},assignments),revision:Date.now()},dataType:'json'});
+apply.onclick=()=>send('streamlit:setComponentValue',{value:{distances:Object.assign({},rules),revision:Date.now()},dataType:'json'});
 window.addEventListener('message',event=>{
  if(event.source!==window.parent||!event.data||event.data.type!=='streamlit:render')return;
- if(!initialized){options=event.data.args.options||[];marketRows=event.data.args.market_rows||[];assignments=Object.assign({},event.data.args.initial_assignments||{});const initial=event.data.args.initial_rules||{};options.forEach(option=>{if(option.value in initial)rules[option.value]=initial[option.value]===250?250:500;});initialized=true;render();}else resize();
+ if(!initialized){options=event.data.args.options||[];const initial=event.data.args.initial_rules||{};options.forEach(option=>{if(option.value in initial)rules[option.value]=initial[option.value]===250?250:500;});initialized=true;render();}else resize();
 });
 window.addEventListener('resize',resize);
 send('streamlit:componentReady',{apiVersion:1});
@@ -417,7 +417,7 @@ send('streamlit:componentReady',{apiVersion:1});
 def market_picker_component():
     directory=Path(tempfile.mkdtemp(prefix='lda_market_picker_'))
     (directory/'index.html').write_text(MARKET_PICKER_HTML,encoding='utf-8')
-    return components.declare_component('lda_campaign_panel_v4',path=str(directory))
+    return components.declare_component('lda_campaign_panel_v2',path=str(directory))
 
 
 @st.cache_resource(show_spinner=False, max_entries=1)
@@ -432,22 +432,10 @@ class OutsideSelectedDMA(ValueError):
     pass
 
 
-def placement_dma_rule(lon,lat,chosen,geometries,distances,names,grid_code=None,national_lookup=None):
-    point=Point(lon,lat)
-    matches=[code for code in chosen if geometries[code].covers(point)]
-    if not matches:
-        # Never let a grid label override a coordinate match to another market.
-        codes,tree=national_lookup()
-        national_matches=[codes[int(i)] for i in tree.query(point,predicate='covered_by')]
-        if national_matches:
-            raise OutsideSelectedDMA('Coordinates match an unselected DMA: '+
-                                     '; '.join(names[code] for code in national_matches))
-        if grid_code in chosen:
-            return {'dma':names[grid_code],'distance':distances[grid_code],
-                    'source':'Grid market fallback',
-                    'note':'No DMA boundary matched the coordinates. Used the grid market; verify DMA and distance before clearance.'}
-        raise OutsideSelectedDMA('No DMA boundary matched the coordinates; grid market is missing, ambiguous, or not selected.')
-    return {'source':'Coordinates','dma':'; '.join(names[code] for code in matches),
+def placement_dma_rule(lon,lat,chosen,geometries,distances,names):
+    matches=[code for code in chosen if geometries[code].covers(Point(lon,lat))]
+    if not matches:raise OutsideSelectedDMA('Outside selected DMA boundary')
+    return {'dma':'; '.join(names[code] for code in matches),
             'distance':max(distances[code] for code in matches),
             'note':'Multiple DMA boundaries matched; larger distance applied.' if len(matches)>1 else ''}
 
@@ -460,51 +448,43 @@ if st.session_state.get('stage6_inventory_context')!=settings_context:
     st.session_state['stage6_dma_selection']=suggested_labels
     st.session_state['stage6_dma_distances']={code:500 for code in dma_names}
     st.session_state['stage6_inventory_context']=settings_context
-    st.session_state['stage6_market_assignments']={}
-st.markdown('**2. Markets & screening distances**')
+st.caption(f'Automatically selected {len(suggested_labels)} DMA(s) from grid market columns. Confirm or edit below.')
+unmatched=[r for r in market_review if r['Match']!='Matched']
+if unmatched:
+    count=sum(r['Placements'] for r in unmatched)
+    st.warning(f'{count:,} placement(s) have missing, ambiguous or unrecognized market names. Review the matches and select any additional DMAs manually.')
+with st.expander('Review market detection',expanded=bool(unmatched)):
+    st.dataframe(pd.DataFrame(market_review),hide_index=True)
+    st.caption('Matching uses market names/codes, not geocoded addresses. Placement coordinates are still checked against your confirmed DMA selection.')
+
+st.markdown('**2. Campaign settings**')
 initial_selection=st.session_state.get('stage6_dma_selection',suggested_labels)
 initial_rules={labels[label]:st.session_state['stage6_dma_distances'].get(labels[label],500)
                for label in initial_selection if label in labels}
-market_rows=[]
-for item in market_review:
-    codes,_=suggest_market_dmas(pd.Series([item['Grid market']]),dma_names)
-    market_rows.append({'market':item['Grid market'],'count':item['Placements'],
-                        'code':next(iter(codes)) if len(codes)==1 else None})
 panel_value=market_picker_component()(
     options=[{'value':code,'label':dma_names[code]} for code in labels.values()],
-    initial_rules=initial_rules,market_rows=market_rows,
-    initial_assignments=st.session_state.get('stage6_market_assignments',{}),
-    key='campaign_panel_v4_'+hashlib.sha256(str(settings_context).encode()).hexdigest()[:16]
+    initial_rules=initial_rules,
+    key='campaign_panel_v2_'+hashlib.sha256(str(settings_context).encode()).hexdigest()[:16]
         +'_'+str(st.session_state.get('stage6_panel_revision',0)),default=None)
-run_clicked=False
 if panel_value is not None:
     try:
-        submission=(settings_context,st.session_state.get('stage6_panel_revision',0),panel_value['revision'])
-        run_clicked=submission!=st.session_state.get('stage6_last_submission')
         proposed=panel_value['distances']
         if not isinstance(proposed,dict) or not proposed:raise ValueError('Select at least one market.')
         if any(code not in dma_names or type(value) is not int or value not in (250,500)
                for code,value in proposed.items()):raise ValueError('Invalid market distance settings.')
-        assignments=panel_value.get('assignments',{})
-        source_markets={item['market'] for item in market_rows}
-        if not isinstance(assignments,dict) or any(
-                market not in source_markets or code not in proposed
-                for market,code in assignments.items()):
-            raise ValueError('Invalid grid market assignment.')
-        st.session_state['stage6_market_assignments']=assignments
         selected_labels=[label for label,code in labels.items() if code in proposed]
         dma_distances={labels[label]:proposed[labels[label]] for label in selected_labels}
         st.session_state['stage6_dma_selection']=selected_labels
         st.session_state['stage6_dma_distances'].update(dma_distances)
         st.session_state['stage6_settings']={'labels':selected_labels,'distances':dma_distances}
-        st.session_state['stage6_last_submission']=submission
     except (KeyError,TypeError,ValueError) as exc:
         st.error(f'Campaign settings: {exc}');st.stop()
 if 'stage6_settings' not in st.session_state:
-    st.info('Confirm your markets and distances, then click Run Nationwide Screening.');reset_control();st.stop()
+    st.info('Confirm your markets and distances, then click Apply campaign settings.');reset_control();st.stop()
 applied=st.session_state['stage6_settings']
 selected_labels=applied['labels'];dma_distances=applied['distances']
-st.caption('Each placement uses its matched DMA distance plus a 50 ft review band. Grid-market fallbacks are flagged for review.')
+st.caption('Applied distances: '+ ' · '.join(f'{dma_names[code]}: {distance} ft' for code,distance in dma_distances.items()))
+st.caption('Each placement uses its coordinate-matched DMA distance plus a 50 ft review band.')
 dma_geoms={labels[label]:selected_dma_geometry(REPO,idx_id,TOKEN,labels[label]) for label in selected_labels}
 
 AMENITIES={'school':'school','kindergarten':'daycare','childcare':'daycare','place_of_worship':'worship','college':'university','university':'university'}
@@ -599,14 +579,6 @@ def placement_pin_title(row, number):
     return f'Placement {number}'
 
 
-def facility_coordinates_html(lat, lon):
-    viewpoint=f'{float(lat):.7f}%2C{float(lon):.7f}'
-    url=f'https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={viewpoint}'
-    return ('<br><a href="'+html.escape(url,quote=True)+'" target="_blank" '
-            'rel="noopener noreferrer" style="display:inline-block;margin:6px 0;'
-            'color:#1565c0;text-decoration:underline;">Open in Street View ↗</a>')
-
-
 def additional_college_pins(map_rows, facility_hits):
     primary = {(str(row['osm_id']), float(row['facility_latitude']), float(row['facility_longitude']))
                for _, _, row in map_rows[:1000]
@@ -625,7 +597,7 @@ def additional_college_pins(map_rows, facility_hits):
         records.append({
             'position': {'lat': lat, 'lng': lon}, 'title': title,
             'popup': f'<b>{html.escape(title)}</b><br>Possible college or university — verify.'
-                     f'<br>OSM: {html.escape(osm_id)}'+facility_coordinates_html(lat,lon),
+                     f'<br>OSM: {html.escape(osm_id)}',
         })
     return records
 
@@ -670,8 +642,7 @@ def dma_osm_pin_records(map_rows):
             title = site['name'].strip() or 'Unnamed OSM site'
             popup = (f'<b>{html.escape(title)}</b><br>'
                      + html.escape(', '.join(site['cats']))
-                     + '<br>OSM: ' + html.escape(site['osm_id'])
-                     + facility_coordinates_html(lat,lon))
+                     + '<br>OSM: ' + html.escape(site['osm_id']))
             records.append({'position': {'lat': lat, 'lng': lon}, 'title': title, 'popup': popup})
     return records, unavailable
 
@@ -699,7 +670,6 @@ def google_review_map_records(rows):
                 'popup':(f'<b>Flagged facility for placement {number}</b><br>'+html.escape(name)
                          +'<br>'+html.escape(str(row['facility_category']))
                          +'<br>OSM: '+html.escape(str(row['osm_id']))
-                         +facility_coordinates_html(facility_lat,facility_lon)
                          +'<br>Mapped facility location; measure manually.')}
         records.append(record)
     return records
@@ -710,7 +680,7 @@ GOOGLE_REVIEW_COMPONENT_HTML=r'''<!doctype html>
 <html><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin">
 <style>
 html,body{margin:0;padding:0;height:100%;font:13px Arial,sans-serif;color:#17212b}
-#map{height:600px;width:100%} .toolbar{background:#fff;margin:10px;padding:10px;border-radius:5px;box-shadow:0 1px 5px #666;max-width:290px}
+#map{height:100%;width:100%} .toolbar{background:#fff;margin:10px;padding:10px;border-radius:5px;box-shadow:0 1px 5px #666;max-width:290px}
 .toolbar button{cursor:pointer;margin-right:6px;padding:5px 9px}.toolbar label{display:inline-block;margin-top:8px;margin-right:8px}
 #distance{font-weight:bold;margin-top:8px}.help{font-size:11px;margin-top:5px}
 #message{position:absolute;bottom:32px;left:12px;z-index:10;background:white;padding:10px;max-width:420px;display:none;border:1px solid #b3261e}
@@ -838,7 +808,7 @@ function sendToStreamlit(type, extra) {
 }
 window.addEventListener('message',function(event) {
  if(event.source!==window.parent || !event.data || event.data.type!=='streamlit:render')return;
- sendToStreamlit('streamlit:setFrameHeight',{height:620});
+ sendToStreamlit('streamlit:setFrameHeight',{height:Math.max(500, Math.round(screen.availHeight*0.85))});
  if(componentStarted)return;
  const args=event.data.args||{};
  if(!Array.isArray(args.records)||!args.records.length)return;
@@ -849,7 +819,7 @@ window.addEventListener('message',function(event) {
  loader.async=true;loader.onerror=()=>showError('Google Maps could not load. Check your connection or browser content blocker.');document.head.appendChild(loader);
 });
 sendToStreamlit('streamlit:componentReady',{apiVersion:1});
-sendToStreamlit('streamlit:setFrameHeight',{height:620});
+sendToStreamlit('streamlit:setFrameHeight',{height:Math.max(500, Math.round(screen.availHeight*0.85))});
 </script></body></html>'''
 
 
@@ -859,7 +829,7 @@ def google_review_component():
     # website referrer restrictions in Safari (it reports about:srcdoc).
     directory=Path(tempfile.mkdtemp(prefix='lda_google_map_'))
     (directory/'index.html').write_text(GOOGLE_REVIEW_COMPONENT_HTML,encoding='utf-8')
-    return components.declare_component('lda_google_review',path=str(directory))
+    return components.declare_component('lda_google_review_v3',path=str(directory))
 
 
 def result_summary_html(counts):
@@ -908,7 +878,7 @@ def flagged_facilities_table(facility_hits):
         record['Nearest distance (ft)']=min(record['Nearest distance (ft)'],hit['distance_ft'])
         if hit.get('applied_distance_ft') is not None:record['_rules'].add(hit['applied_distance_ft'])
         record['_rows'].add(hit['screening_row'])
-        record['_sources'].add(f"{hit['source_file']}: row {hit['source_row']}")
+        record['_sources'].add(f"{hit['source_file']} / {hit.get('source_sheet', 'CSV')}: row {hit['source_row']}")
     records=[]
     for record in grouped.values():
         rows=record.pop('_rows');sources=record.pop('_sources');rules=record.pop('_rules')
@@ -960,25 +930,19 @@ def add_suggested_markets_and_rerun(codes):
     st.session_state['stage6_rerun_requested'] = True
 
 
+run_clicked=st.button('Run Nationwide Screening',type='primary')
 run_clicked=st.session_state.pop('stage6_rerun_requested',False) or run_clicked
 progress=st.status('Screening in progress… Checking placement coordinates',state='running',expanded=True) if run_clicked else None
 try:
     chosen=[labels[x] for x in selected_labels]
     points=[]; point_rules=[];all_needed=set();valid=[]
     outside_points=[]
-    grid_codes={}
-    for value in df[inventory_meta['market']].fillna('').astype(str).unique():
-        matches,_=suggest_market_dmas(pd.Series([value]),dma_names)
-        grid_codes[value]=st.session_state.get('stage6_market_assignments',{}).get(value.strip() or '(blank)',
-            next(iter(matches)) if len(matches)==1 else None)
     for _,r in df.iterrows():
         rule=None
         try:
             lat=float(r[lat_col]);lon=float(r[lon_col]);
             if not (math.isfinite(lat) and math.isfinite(lon) and -90<=lat<=90 and -180<=lon<=180):raise ValueError('Invalid coordinate')
-            rule=placement_dma_rule(lon,lat,chosen,dma_geoms,dma_distances,dma_names,
-                                    grid_codes.get(str(r[inventory_meta['market']])),
-                                    lambda:nationwide_dma_lookup(REPO,idx_id,TOKEN))
+            rule=placement_dma_rule(lon,lat,chosen,dma_geoms,dma_distances,dma_names)
             needs=needed_states(lon,lat)
             if not needs:raise ValueError('No matching state geometry / unsupported territory')
             points.append((lat,lon,needs,''));all_needed.update(needs);valid.append((lat,lon))
@@ -989,7 +953,7 @@ try:
         except Exception as exc:points.append((None,None,[],str(exc)))
         point_rules.append(rule)
 
-    if progress:progress.write(f'Coordinate checks complete: {len(valid):,} of {len(df):,} placements ready for screening.')
+    if progress:progress.write(f'Coordinate checks complete: {len(valid):,} of {len(df):,} placements located in the selected DMAs.')
     available={};missing=[]
     for slug in sorted(all_needed):
         release=latest_asset(rels,f'stage6-osm-{slug}-','facilities.geojsonseq.gz')
@@ -998,7 +962,7 @@ try:
     st.caption(f'Placements: {len(df):,} · Required state datasets: {", ".join(state_names[s] for s in sorted(all_needed)) or "none"}')
     if missing:st.error('Missing state snapshots: '+', '.join(state_names[s] for s in missing)+'. Placements requiring these states will be marked Unable to Locate.')
 
-    fingerprint=('unified-markets-v1',inventory_key,idx_id,tuple(sorted(st.session_state.get('stage6_market_assignments',{}).items())),tuple(sorted(dma_distances.items())),tuple(sorted((k,v['tag']) for k,v in available.items())))
+    fingerprint=('university-review-v1',inventory_key,idx_id,tuple(sorted(dma_distances.items())),tuple(sorted((k,v['tag']) for k,v in available.items())))
     if run_clicked:
         start=time.perf_counter(); datasets={};load_errors={}
         suggested_additions=Counter()
@@ -1032,17 +996,15 @@ try:
             rec={'screening_status':'GRAY — Unable to screen','distance_ft':None,'nearby_facility':'',
                  'facility_category':'','osm_id':'','geometry_quality':'',
                  'facility_latitude':None,'facility_longitude':None,'screening_notes':'Human review required',
-                 'state_snapshots':'','matched_dma':'','dma_match_source':'','applied_distance_ft':None}
+                 'state_snapshots':'','matched_dma':'','applied_distance_ft':None}
             rule=point_rules[screening_row-2]
             if rule:
                 restriction=rule['distance']
-                rec.update({'matched_dma':rule['dma'],'dma_match_source':rule['source'],
-                            'applied_distance_ft':restriction})
-                if rule['note']:rec['screening_notes']+=' '+rule['note']
+                rec.update({'matched_dma':rule['dma'],'applied_distance_ft':restriction})
             if error:rec['screening_notes']=error;results.append(rec);continue
             bad=[s for s in needs if s not in datasets]
             if bad:
-                rec['screening_notes']='Missing/stale/failed state coverage: '+', '.join(state_names[s] for s in bad)+(' '+rule['note'] if rule['note'] else '')
+                rec['screening_notes']='Missing/stale/failed state coverage: '+', '.join(state_names[s] for s in bad)
                 results.append(rec);continue
             project=local_projection(lon,lat); p=Point(0,0)
             radius_m=(restriction+50)*.3048;near=[]
@@ -1061,7 +1023,7 @@ try:
             near.sort(key=lambda item:item[0])
             red_trigger=next((item for item in near if facility_triggers_red(*item, restriction)),None)
             if red_trigger:status='RED — Potential conflict'
-            elif near or rule['source']=='Grid market fallback':status='YELLOW — Review required'
+            elif near:status='YELLOW — Review required'
             else:status='GREEN — No detected conflict'
             trigger=red_trigger or (near[0] if near else None)
             rec['screening_status']=status
@@ -1081,6 +1043,7 @@ try:
                         'longitude':facility_lon,'status':hit_status,'category':'; '.join(facility['cats']),
                         'osm_id':facility['osm_id'],'distance_ft':round(distance/.3048,1),
                         'screening_row':screening_row,'applied_distance_ft':restriction,'source_file':str(source[inventory_meta['file']]),
+                        'source_sheet':str(source[inventory_meta['sheet']]),
                         'source_row':str(source[inventory_meta['row']])})
             if trigger:
                 d,f=trigger
@@ -1136,7 +1099,7 @@ if suggested_additions:
                   on_click=add_suggested_markets_and_rerun,args=(tuple(suggested_additions),))
 if st.session_state['stage6_errors']:
     st.error('State data errors: '+ '; '.join(f'{state_names[k]}: {v}' for k,v in st.session_state['stage6_errors'].items()))
-priority=[x for x in ('screening_status','distance_ft','nearby_facility','facility_category','matched_dma','dma_match_source','applied_distance_ft','Unit #','Location Description','screening_notes') if x in res]
+priority=[x for x in ('screening_status','distance_ft','nearby_facility','facility_category','matched_dma','applied_distance_ft','Unit #','Location Description','screening_notes') if x in res]
 res_display=res.copy()
 res_display['screening_status']=res_display['screening_status'].map(display_status)
 a,b=st.columns(2)
@@ -1171,8 +1134,21 @@ if map_rows:
         st.caption('Google Maps business labels appear as you zoom in. Ruler and pin controls run within the map.')
         map_records=google_review_map_records(map_rows)
         map_identity=hashlib.sha256((json.dumps([map_records,osm_sites,college_pins],allow_nan=False)+google_key).encode()).hexdigest()[:20]
-        google_review_component()(records=map_records,osm_sites=osm_sites,college_pins=college_pins,api_key=google_key,
-                                  key='google_review_'+map_identity,default=None)
+        # Target this map's own Streamlit container rather than guessing the
+        # iframe title (which differs across Streamlit versions). Streamlit
+        # may set an inline iframe height when the component reports its size;
+        # this CSS deliberately overrides that height with viewport units.
+        st.markdown('''<style>
+        div.st-key-lda_map_viewport iframe {
+            height: 90vh !important;
+            min-height: 500px !important;
+            width: 100% !important;
+            display: block;
+        }
+        </style>''', unsafe_allow_html=True)
+        with st.container(key='lda_map_viewport'):
+            google_review_component()(records=map_records,osm_sites=osm_sites,college_pins=college_pins,api_key=google_key,
+                                      key='google_review_v3_'+map_identity,default=None)
     else:
         st.info('Add GOOGLE_MAPS_API_KEY in Streamlit Secrets to use Google Maps. Showing the existing CARTO map meanwhile.')
         center=[sum(x[0] for x in map_rows)/len(map_rows),sum(x[1] for x in map_rows)/len(map_rows)]
@@ -1208,7 +1184,6 @@ if map_rows:
                 facility_popup=(f'<b>Flagged facility for placement {row_number}</b><br>'
                     +html.escape(name)+'<br>'+html.escape(str(r['facility_category']))
                     +'<br>OSM: '+html.escape(str(r['osm_id']))
-                    +facility_coordinates_html(facility_lat,facility_lon)
                     +'<br>Pin marks mapped facility location; measure manually.')
                 folium.Marker([float(facility_lat),float(facility_lon)],
                     icon=folium.Icon(color='orange' if r.get('facility_category') == 'university' else color,
