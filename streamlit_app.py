@@ -135,13 +135,75 @@ def asset_bytes(repo,asset_id,token):
         raise RuntimeError('GitHub returned JSON instead of release asset; check token permissions')
     return r.content
 
-def latest_asset(all_releases,prefix,filename):
+# A freshness warning is not a failed dataset validation.
+OSM_MAX_AGE_DAYS = 10
+OSM_FALLBACK_LIMIT = 3  # Bound retries to the latest three complete releases per state.
+
+
+def state_snapshot_candidates(all_releases, slug):
+    pattern = re.compile(r'stage6-osm-' + re.escape(slug) + r'-[0-9]+')
+    candidates=[]
     for rel in all_releases:
-        if rel.get('draft') or rel.get('prerelease') or not rel.get('tag_name','').startswith(prefix):continue
+        if rel.get('draft') or rel.get('prerelease') or not pattern.fullmatch(rel.get('tag_name','')):
+            continue
         assets={a['name']:a['id'] for a in rel.get('assets',[])}
-        if filename in assets and 'manifest.json' in assets:
-            return {'tag':rel['tag_name'],'file_id':assets[filename],'manifest_id':assets['manifest.json']}
-    return None
+        if 'facilities.geojsonseq.gz' in assets and 'manifest.json' in assets:
+            candidates.append({'tag':rel['tag_name'],'file_id':assets['facilities.geojsonseq.gz'],
+                               'manifest_id':assets['manifest.json']})
+    return candidates[:OSM_FALLBACK_LIMIT]
+
+
+def snapshot_date(value, now):
+    try:
+        date=datetime.fromisoformat(str(value).replace('Z','+00:00'))
+        if date.tzinfo is None or date > now:
+            return None
+        return date.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def snapshot_freshness(manifest, now):
+    source=snapshot_date(manifest.get('osm_timestamp'),now)
+    generated=snapshot_date(manifest.get('generated_utc'),now)
+    notes=[]
+    if source is None:
+        notes.append('OSM source date unavailable; freshness cannot be confirmed')
+    date=source or generated
+    if date is not None:
+        days=(now-date).total_seconds()/86400
+        basis='OSM source' if source is not None else 'snapshot build'
+        label=f'{basis} {date:%Y-%m-%d %H:%M} UTC ({days:.1f} days old)'
+        if days>OSM_MAX_AGE_DAYS:
+            notes.append(f'{label}; older than {OSM_MAX_AGE_DAYS} days')
+    else:
+        label='OSM source and snapshot build dates unavailable'
+    return label, '; '.join(notes), source
+
+
+def load_best_state(repo, slug, candidates, token, bounds):
+    """Return the newest loadable validated release; never bypass dataset integrity checks."""
+    failures=[]
+    for release in candidates:
+        try:
+            feats,tree,manifest=load_filtered_state(repo,release['file_id'],release['manifest_id'],token,bounds)
+            if manifest.get('state') != slug:
+                raise RuntimeError('Snapshot state mismatch')
+        except Exception as exc:
+            failures.append(f"{release['tag']}: {exc}")
+            continue
+        label,warning,source=snapshot_freshness(manifest,datetime.now(timezone.utc))
+        if failures:
+            fallback=f"Using previous validated snapshot {release['tag']}; newer snapshot could not be loaded"
+            warning='; '.join(x for x in (warning,fallback) if x)
+        return (feats,tree,manifest),release,{'label':label,'warning':warning,'source':source}
+    raise RuntimeError('No usable snapshot among available candidates: '+'; '.join(failures))
+
+
+def screening_status_for(red_trigger, near, data_warning):
+    if red_trigger:return 'RED — Potential conflict'
+    if near or data_warning:return 'YELLOW — Review required'
+    return 'GREEN — No detected conflict'
 
 def osm_refresh_label(all_releases, now):
     """Report the oldest GitHub publication among the snapshots the app would select."""
@@ -619,20 +681,22 @@ def dma_osm_pin_records(map_rows):
             seen.add((round(float(lat), 7), round(float(lon), 7)))
     records = []
     unavailable = []
+    map_warnings = {}
+    screening_releases = st.session_state.get('stage6_used_releases',{})
     for slug, state in state_geoms.items():
         if not within_dma.intersects(state):
             continue
-        release = latest_asset(rels, f'stage6-osm-{slug}-', 'facilities.geojsonseq.gz')
-        if not release:
+        candidates = ([screening_releases[slug]] if slug in screening_releases
+                      else state_snapshot_candidates(rels,slug))
+        if not candidates:
             unavailable.append(state_names[slug])
             continue
         try:
-            # Use the full DMA envelope so generalized state edges don't clip pins.
-            facilities, _, manifest = load_filtered_state(
-                REPO, release['file_id'], release['manifest_id'], TOKEN, area.bounds)
-            generated = datetime.fromisoformat(str(manifest['generated_utc']).replace('Z', '+00:00'))
-            if (datetime.now(timezone.utc) - generated).total_seconds() > 10 * 86400:
-                raise ValueError('Stale snapshot')
+            # Use the full DMA envelope and the same release as screening where possible.
+            (facilities, _, manifest), release, info = load_best_state(REPO,slug,candidates,TOKEN,area.bounds)
+            warning = st.session_state.get('stage6_data_info',{}).get(slug,info)['warning']
+            if warning:
+                map_warnings[state_names[slug]]=warning
         except Exception:
             unavailable.append(state_names[slug])
             continue
@@ -648,8 +712,9 @@ def dma_osm_pin_records(map_rows):
             popup = (f'<b>{html.escape(title)}</b><br>'
                      + html.escape(', '.join(site['cats']))
                      + '<br>OSM: ' + html.escape(site['osm_id']))
+            if warning:popup += '<br>'+html.escape(warning)
             records.append({'position': {'lat': lat, 'lng': lon}, 'title': title, 'popup': popup})
-    return records, unavailable
+    return records, unavailable, map_warnings
 
 
 def google_review_map_records(rows):
@@ -663,7 +728,8 @@ def google_review_map_records(rows):
                +'<br>Distance: '+html.escape(str(row['distance_ft']))+' ft'
                +'<br>Facility: '+html.escape(str(row['nearby_facility'])[:150])
                +'<br>DMA: '+html.escape(str(row.get('matched_dma','')))
-               +'<br>Applied distance: '+html.escape(str(row.get('applied_distance_ft','')))+' ft')
+               +'<br>Applied distance: '+html.escape(str(row.get('applied_distance_ft','')))+' ft'
+               +'<br>'+html.escape(str(row.get('screening_notes',''))))
         record={'position':{'lat':float(lat),'lng':float(lon)},'color':colors.get(flag,colors['GRAY']),
                 'title':f'{title}: {status}','popup':popup,'facility':None}
         facility_lat=row.get('facility_latitude');facility_lon=row.get('facility_longitude')
@@ -876,17 +942,20 @@ def flagged_facilities_table(facility_hits):
             grouped[identity]={'Business name':hit['name'] or 'Unnamed mapped facility',
                 'Latitude':lat,'Longitude':lon,'Status':hit['status'],'Category':hit['category'],
                 'OSM ID':osm_id,'Nearest distance (ft)':hit['distance_ft'],
-                '_rows':set(),'_sources':set(),'_rules':set(),
+                '_rows':set(),'_sources':set(),'_rules':set(),'_data_warnings':set(),
                 'Location note':'Mapped OSM location; street address not verified. Measure manually.'}
         record=grouped[identity]
         if hit['status']=='RED':record['Status']='RED'
         record['Nearest distance (ft)']=min(record['Nearest distance (ft)'],hit['distance_ft'])
         if hit.get('applied_distance_ft') is not None:record['_rules'].add(hit['applied_distance_ft'])
+        if hit.get('data_warning'):record['_data_warnings'].add(hit['data_warning'])
         record['_rows'].add(hit['screening_row'])
         record['_sources'].add(f"{hit['source_file']} / {hit.get('source_sheet', 'CSV')}: row {hit['source_row']}")
     records=[]
     for record in grouped.values():
         rows=record.pop('_rows');sources=record.pop('_sources');rules=record.pop('_rules')
+        warnings=record.pop('_data_warnings')
+        if warnings:record['Location note']+=' Data freshness warning: '+ ' | '.join(sorted(warnings))
         record['Applied distance(s) (ft)']=', '.join(map(str,sorted(rules)))
         record['Matched placement count']=len(rows)
         record['Screening worksheet rows']=', '.join(map(str,sorted(rows)))
@@ -962,15 +1031,15 @@ try:
     if progress:progress.write(f'Coordinate checks complete: {len(valid):,} of {len(df):,} placements located in the selected DMAs.')
     available={};missing=[]
     for slug in sorted(all_needed):
-        release=latest_asset(rels,f'stage6-osm-{slug}-','facilities.geojsonseq.gz')
-        if release:available[slug]=release
+        candidates=state_snapshot_candidates(rels,slug)
+        if candidates:available[slug]=candidates
         else:missing.append(slug)
     st.caption(f'Placements: {len(df):,} · Required state datasets: {", ".join(state_names[s] for s in sorted(all_needed)) or "none"}')
     if missing:st.error('Missing state snapshots: '+', '.join(state_names[s] for s in missing)+'. Placements requiring these states will be marked Unable to Locate.')
 
-    fingerprint=('university-review-v1',inventory_key,idx_id,tuple(sorted(dma_distances.items())),tuple(sorted((k,v['tag']) for k,v in available.items())))
+    fingerprint=('stale-fallback-v1',inventory_key,idx_id,tuple(sorted(dma_distances.items())),tuple(sorted((k,tuple((r['tag'],r['file_id'],r['manifest_id']) for r in v)) for k,v in available.items())))
     if run_clicked:
-        start=time.perf_counter(); datasets={};load_errors={}
+        start=time.perf_counter(); datasets={};load_errors={};used_releases={};data_info={}
         suggested_additions=Counter()
         if outside_points:
             progress.update(label='Looking up markets for out-of-market placements…',state='running')
@@ -982,14 +1051,14 @@ try:
         if valid:
             bounds=(min(p[1] for p in valid)-.04,min(p[0] for p in valid)-.04,
                     max(p[1] for p in valid)+.04,max(p[0] for p in valid)+.04)
-            for slug,rel in available.items():
+            for slug,candidates in available.items():
                 progress.update(label=f'Loading {state_names[slug]} data…',state='running')
                 try:
-                    feats,tree,manifest=load_filtered_state(REPO,rel['file_id'],rel['manifest_id'],TOKEN,bounds)
-                    date=datetime.fromisoformat(str(manifest['generated_utc']).replace('Z','+00:00'))
-                    if (datetime.now(timezone.utc)-date).total_seconds()>10*86400:raise RuntimeError('Snapshot older than 10 days')
-                    datasets[slug]=(feats,tree,manifest)
-                    progress.write(f'{state_names[slug]} data ready.')
+                    dataset,release,info=load_best_state(REPO,slug,candidates,TOKEN,bounds)
+                    datasets[slug]=dataset;used_releases[slug]=release;data_info[slug]=info
+                    if info['warning']:
+                        progress.write(f"{state_names[slug]} data ready with warning: {info['warning']}")
+                    else:progress.write(f'{state_names[slug]} data ready.')
                 except Exception as exc:
                     load_errors[slug]=str(exc)
                     progress.write(f'{state_names[slug]} data unavailable; affected placements will be marked Unable to Locate.')
@@ -1009,8 +1078,12 @@ try:
                 rec.update({'matched_dma':rule['dma'],'applied_distance_ft':restriction})
             if error:rec['screening_notes']=error;results.append(rec);continue
             bad=[s for s in needs if s not in datasets]
+            data_warning='; '.join(f"{state_names[s]}: {data_info[s]['warning']}"
+                                   for s in needs if s in data_info and data_info[s]['warning'])
+            rec['state_snapshots']='; '.join(f'{s}: {used_releases[s]["tag"]}' for s in needs if s in used_releases)
             if bad:
-                rec['screening_notes']='Missing/stale/failed state coverage: '+', '.join(state_names[s] for s in bad)
+                rec['screening_notes']='Missing/failed state coverage: '+', '.join(state_names[s] for s in bad)
+                if data_warning:rec['screening_notes']+='; '+data_warning
                 results.append(rec);continue
             project=local_projection(lon,lat); p=Point(0,0)
             radius_m=(restriction+50)*.3048;near=[]
@@ -1028,13 +1101,13 @@ try:
                     if d<=radius_m:near.append((d,f))
             near.sort(key=lambda item:item[0])
             red_trigger=next((item for item in near if facility_triggers_red(*item, restriction)),None)
-            if red_trigger:status='RED — Potential conflict'
-            elif near:status='YELLOW — Review required'
-            else:status='GREEN — No detected conflict'
+            status=screening_status_for(red_trigger,near,data_warning)
             trigger=red_trigger or (near[0] if near else None)
             rec['screening_status']=status
-            rec['state_snapshots']='; '.join(f'{s}: {available[s]["tag"]}' for s in needs)
             rec['screening_notes']='OSM candidate screening only; human review required.'+(' '+rule['note'] if rule['note'] else '')
+            if data_warning:
+                rec['screening_notes']+=' Data freshness warning — '+data_warning+'. Verify against current sources before clearance.'
+                if not near:rec['screening_notes']+=' No conflict detected in the available snapshot; Needs Review due to data quality.'
             if any(f['cats'] == ['university'] for _,f in near):
                 rec['screening_notes']+=' Possible college or university — verify.'
             # Export every candidate within the review band, not only the primary
@@ -1050,7 +1123,7 @@ try:
                         'osm_id':facility['osm_id'],'distance_ft':round(distance/.3048,1),
                         'screening_row':screening_row,'applied_distance_ft':restriction,'source_file':str(source[inventory_meta['file']]),
                         'source_sheet':str(source[inventory_meta['sheet']]),
-                        'source_row':str(source[inventory_meta['row']])})
+                        'source_row':str(source[inventory_meta['row']]),'data_warning':data_warning})
             if trigger:
                 d,f=trigger
                 facility_lat,facility_lon=facility_pin_location(f['geom'])
@@ -1063,6 +1136,8 @@ try:
         st.session_state['stage6_fingerprint']=fingerprint
         st.session_state['stage6_elapsed']=time.perf_counter()-start
         st.session_state['stage6_errors']=load_errors
+        st.session_state['stage6_used_releases']=used_releases
+        st.session_state['stage6_data_info']=data_info
         st.session_state['stage6_facility_hits']=facility_hits
         st.session_state.pop('stage6_map_osm_sites',None)
         st.session_state['stage6_suggested_additions']=suggested_additions
@@ -1103,6 +1178,18 @@ if suggested_additions:
     with st.container(key='stage6_suggested_rerun_action'):
         st.button('Add suggested markets and rerun screening',
                   on_click=add_suggested_markets_and_rerun,args=(tuple(suggested_additions),))
+data_info=st.session_state.get('stage6_data_info',{})
+source_dates=[info['source'] for info in data_info.values() if info['source'] is not None]
+if source_dates:
+    oldest=min(source_dates)
+    incomplete=' (known source dates only)' if len(source_dates)!=len(data_info) else ''
+    st.caption(f'Oldest OSM source used for this screening: {oldest:%Y-%m-%d %H:%M} UTC{incomplete}')
+data_warnings=[f"{state_names[slug]}: {info['warning']}" for slug,info in data_info.items() if info['warning']]
+if data_warnings:
+    st.warning('Screening completed using best available validated OSM data. '
+               'Affected placements with no detected conflict are marked Needs Review; '
+               'detected potential conflicts remain flagged. Verify against current sources. '
+               + ' | '.join(data_warnings))
 if st.session_state['stage6_errors']:
     st.error('State data errors: '+ '; '.join(f'{state_names[k]}: {v}' for k,v in st.session_state['stage6_errors'].items()))
 priority=[x for x in ('screening_status','distance_ft','nearby_facility','facility_category','matched_dma','applied_distance_ft','Unit #','Location Description','screening_notes') if x in res]
@@ -1122,16 +1209,18 @@ if map_rows:
     cached_osm=st.session_state.get('stage6_map_osm_sites')
     if cached_osm is None or cached_osm[0]!=osm_cache_key:
         with st.spinner('Loading OSM sites across the selected markets…'):
-            osm_sites,unavailable=dma_osm_pin_records(map_rows)
+            osm_sites,unavailable,map_warnings=dma_osm_pin_records(map_rows)
         college_positions={(round(pin['position']['lat'],7),round(pin['position']['lng'],7))
                            for pin in college_pins}
         osm_sites=[site for site in osm_sites if
                    (round(site['position']['lat'],7),round(site['position']['lng'],7)) not in college_positions]
-        st.session_state['stage6_map_osm_sites']=(osm_cache_key,osm_sites,unavailable)
+        st.session_state['stage6_map_osm_sites']=(osm_cache_key,osm_sites,unavailable,map_warnings)
     else:
-        _,osm_sites,unavailable=cached_osm
+        _,osm_sites,unavailable,map_warnings=cached_osm
     if unavailable:
         st.warning('OSM site pins unavailable for: '+', '.join(unavailable))
+    if map_warnings:
+        st.warning('OSM site pins use best available data: '+ ' | '.join(f'{name}: {note}' for name,note in map_warnings.items()))
     if google_key and osm_sites:
         st.caption('Turn on Show OSM site pins in the map toolbar and zoom in to see the black pins.')
     if not osm_sites and not unavailable:
@@ -1183,6 +1272,7 @@ if map_rows:
         for row_number,(lat,lon,r) in enumerate(map_rows[:1000],start=1):
             flag=status_code(r['screening_status']);status=display_status(r['screening_status']);color=colors.get(flag,'gray')
             popup=f'<b>{html.escape(placement_pin_title(r,row_number))}</b><br>'+html.escape(status)+'<br>Distance: '+html.escape(str(r['distance_ft']))+' ft<br>Facility: '+html.escape(str(r['nearby_facility'])[:150])
+            popup+='<br>'+html.escape(str(r.get('screening_notes','')))
             folium.CircleMarker([lat,lon],radius=6,color=color,fill=True,fill_opacity=.85,popup=folium.Popup(popup,max_width=350)).add_to(placement_layer)
             facility_lat=r.get('facility_latitude');facility_lon=r.get('facility_longitude')
             if flag in ('RED','YELLOW') and pd.notna(facility_lat) and pd.notna(facility_lon):
